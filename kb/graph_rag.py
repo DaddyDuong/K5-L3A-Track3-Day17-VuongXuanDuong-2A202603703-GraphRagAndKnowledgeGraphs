@@ -18,8 +18,8 @@ from functools import lru_cache
 
 from . import llm
 from .flat_rag import generate
-from .graph_build import canon, load
-from .retriever import get_retriever, tokenize
+from .graph_build import ENTITY_TYPES, canon, load
+from .retriever import BM25, get_retriever, tokenize
 
 SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connect everything to everything
 HUB_DEGREE = 40                                        # do not expand *through* nodes busier than this
@@ -44,8 +44,35 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    text = canon(question)
+    labels = []
+    for node, data in g.nodes(data=True):
+        node_type = data.get("type")
+        if node_type != "Symbol" and node_type not in ENTITY_TYPES:
+            continue
+        label = canon(data.get("label") or node)
+        if not label:
+            continue
+        if len(label.split()) == 1 and len(label) < 4:
+            continue                            # "api", "pdf" etc. are too noisy as seeds
+        labels.append((len(label), label, node))
+    labels.sort(key=lambda row: (-row[0], row[1]))          # longest label first: "map mode" before "map"
+
+    found: list[str] = []
+    used_labels: set[str] = set()
+    for _, label, node in labels:
+        if label in used_labels:
+            continue
+        pattern = r"(?<![a-z0-9.])" + re.escape(label) + r"(?![a-z0-9.])"
+        if re.search(pattern, text):
+            used_labels.add(label)
+            found.append(node)
+
+    for chunk in get_retriever().search(question, k_pages):
+        node = f"page:{chunk['slug']}"
+        if node in g and node not in found:
+            found.append(node)
+    return found
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +82,30 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seeds_set = set(start)
+    visited = set(start)
+    frontier = list(dict.fromkeys(start))
+    traversed: list[tuple] = []
+    seen_edges: set[tuple] = set()
+    for _ in range(hops):
+        next_frontier: list[str] = []
+        for node in frontier:
+            if node not in seeds_set and g.degree(node) > HUB_DEGREE:
+                continue                        # hub: reached but never expanded
+            incident = list(g.out_edges(node, data=True)) + list(g.in_edges(node, data=True))
+            for u, v, data in incident:
+                if data.get("relation") in SKIP_RELATIONS:
+                    continue                    # structural edges connect everything
+                key = (u, v, data.get("relation"), data.get("source"))
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    traversed.append((u, v, data))
+                other = v if u == node else u       # walk edges in both directions
+                if other not in visited:
+                    visited.add(other)
+                    next_frontier.append(other)
+        frontier = next_frontier
+    return visited, traversed
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +126,53 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    question_tokens = set(tokenize(question))
+    interesting = {"RELATED", "LINKS_TO", "MENTIONS", "SIMILAR_TO"}
+    kept = []
+    for u, v, data in edges:
+        if data.get("layer") != "llm" and data.get("relation") not in interesting:
+            continue
+        kept.append((_edge_score(data, question_tokens, g, u, v), u, v, data))
+    kept.sort(key=lambda row: -row[0])
+    kept = kept[:MAX_FACTS]
+
+    facts: list[str] = []
+    cited: dict[str, int] = {}
+    for _, u, v, data in kept:
+        line = f"{_label(g, u)} -[{data.get('relation')}]-> {_label(g, v)}"
+        source = data.get("source", "")
+        if source:
+            line += f"   [{source}]"
+            cited[source] = cited.get(source, 0) + 1
+        if data.get("evidence"):
+            line += f' "{data["evidence"]}"'
+        facts.append(line)
+
+    reached = [node[len("page:"):] for node in nodes if node.startswith("page:")]
+    ranked_pages = sorted(dict.fromkeys(reached + list(cited)),
+                          key=lambda slug: (-cited.get(slug, 0), slug))[:MAX_PAGES]
+
+    passages, used = [], []
+    for slug in ranked_pages:
+        text = _best_passage(slug, question)
+        if text:
+            passages.append(f"[{slug}] {text}")
+            used.append(slug)
+
+    context = "Knowledge graph facts:\n" + ("\n".join(facts) or "(no facts)")
+    if passages:
+        context += "\n\nPassages:\n\n" + "\n\n".join(passages)
+    return context, used
+
+
+def _best_passage(slug: str, question: str) -> str:
+    """Best BM25 chunk of one page for the question (that page may be outside the global top-k)."""
+    chunks = [c for c in get_retriever().chunks if c["slug"] == slug]
+    if not chunks:
+        return ""
+    bm = BM25([tokenize(c["text"]) for c in chunks])
+    ranked = bm.top(tokenize(question), 1)
+    return chunks[ranked[0][0]]["text"] if ranked else chunks[0]["text"]
 
 
 # --------------------------------------------------------------------------- answer
